@@ -79,9 +79,6 @@ XPFSet gTranslationSet = {
 	.supported=xpf_supported_always,
 	.metrics={
 		"kernelSymbol.cpu_ttep",
-		"kernelSymbol.gVirtBase",
-		"kernelSymbol.gPhysBase",
-		"kernelSymbol.gPhysSize",
 		"kernelSymbol.ptov_table",
 		"kernelConstant.pointer_mask",
 		"kernelConstant.T1SZ_BOOT",
@@ -98,8 +95,6 @@ XPFSet gPhysmapSet = {
 		"kernelSymbol.vm_page_array_ending_addr",
 		"kernelSymbol.vm_first_phys_ppnum",
 		"kernelSymbol.vm_first_phys",
-		"kernelSymbol.vm_last_phys",
-		"kernelSymbol.pp_attr_table",
 		"kernelSymbol.pv_head_table",
 		"kernelSymbol.ptov_table",
 		"kernelConstant.PT_INDEX_MAX",
@@ -253,8 +248,34 @@ PFSection *xpf_pfsec_init(const char *filesetEntryId, const char *segName, const
 	return section;
 }
 
+static PFSection *xpf_pfsec_init_with_segment_fallback(const char *filesetEntryId, const char *segName, const char *sectName)
+{
+	PFSection *section = xpf_pfsec_init(filesetEntryId, segName, sectName);
+	if (section) {
+		return section;
+	}
+
+	section = xpf_pfsec_init(filesetEntryId, segName, NULL);
+	if (section) {
+		return section;
+	}
+
+	if (filesetEntryId && gXPF.kernelIsFileset) {
+		section = pfsec_init_from_macho(gXPF.kernel, NULL, segName, sectName);
+		if (!section && sectName) {
+			section = pfsec_init_from_macho(gXPF.kernel, NULL, segName, NULL);
+		}
+		if (section) {
+			pfsec_set_cached(section, true);
+			pfsec_set_pointer_decoder(section, xpfsec_decode_pointer);
+		}
+	}
+	return section;
+}
+
 int xpf_start_with_kernel_path(const char *kernelPath)
 {
+	xpf_clear_error();
 	gXPF.kernelFd = open(kernelPath, O_RDONLY);
 	if (gXPF.kernelFd < 0) {
 		xpf_set_error("Failed to open kernelcache");
@@ -307,13 +328,16 @@ int xpf_start_with_kernel_path(const char *kernelPath)
 	gXPF.kernel = machoCandidate;
 	gXPF.kernelIsFileset = macho_get_filetype(gXPF.kernel) == MH_FILESET;
 
-	gXPF.kernelTextSection = xpf_pfsec_init("com.apple.kernel", "__TEXT_EXEC", "__text");
+	gXPF.kernelTextSection = xpf_pfsec_init_with_segment_fallback("com.apple.kernel", "__TEXT_EXEC", "__text");
+	gXPF.kernelBootTextSection = xpf_pfsec_init_with_segment_fallback(NULL, "__TEXT_BOOT_EXEC", "__text");
 	gXPF.kernelPinstSection = xpf_pfsec_init("com.apple.kernel", "__LAST", "__pinst");
 	gXPF.kernelPPLTextSection = xpf_pfsec_init("com.apple.kernel", "__PPLTEXT", "__text");
 	gXPF.kernelStringSection = xpf_pfsec_init("com.apple.kernel", "__TEXT", "__cstring");
 	gXPF.kernelConstSection = xpf_pfsec_init("com.apple.kernel", "__TEXT", "__const");
-	gXPF.kernelDataConstSection = xpf_pfsec_init("com.apple.kernel", "__DATA_CONST", "__const");
-	gXPF.kernelDataSection = xpf_pfsec_init("com.apple.kernel", "__DATA", "__data");
+	gXPF.kernelDataConstSection = xpf_pfsec_init_with_segment_fallback("com.apple.kernel", "__DATA_CONST", "__const");
+	gXPF.kernelDataSection = xpf_pfsec_init_with_segment_fallback("com.apple.kernel", "__DATA", "__data");
+	gXPF.kernelRootDataConstSection = gXPF.kernelIsFileset ? xpf_pfsec_init(NULL, "__DATA_CONST", NULL) : gXPF.kernelDataConstSection;
+	gXPF.kernelRootDataSection = gXPF.kernelIsFileset ? xpf_pfsec_init(NULL, "__DATA", NULL) : gXPF.kernelDataSection;
 	gXPF.kernelOSLogSection = xpf_pfsec_init("com.apple.kernel", "__TEXT", "__os_log");
 	gXPF.kernelBootdataInit = xpf_pfsec_init("com.apple.kernel", "__BOOTDATA", "__init");
 
@@ -362,6 +386,10 @@ int xpf_start_with_kernel_path(const char *kernelPath)
 	if (!gXPF.kernelEntry) {
 		xpf_set_error("Failed to find kernel entry point");
 		return -1;
+	}
+	gXPF.kernelEntryTextSection = gXPF.kernelTextSection;
+	if (gXPF.kernelBootTextSection && pfsec_contains_vmaddr(gXPF.kernelBootTextSection, gXPF.kernelEntry)) {
+		gXPF.kernelEntryTextSection = gXPF.kernelBootTextSection;
 	}
 
 	const char *versionSearchString = "Darwin Kernel Version ";
@@ -441,6 +469,7 @@ uint64_t xpf_item_resolve(const char *name)
 	while (item) {
 		if (!strcmp(item->name, name)) {
 			if (!item->cached) {
+				xpf_clear_error();
 				item->cache = item->finder(item->ctx);
 				item->cached = true;
 			}
@@ -493,6 +522,7 @@ bool xpf_set_is_supported(const char *name)
 
 int xpf_offset_dictionary_add_set(xpc_object_t xdict, XPFSet *set)
 {
+	xpf_clear_error();
 	if (!set->supported()) {
 		return -1;
 	}
@@ -551,6 +581,14 @@ xpc_object_t xpf_construct_offset_dictionary(const char *sets[])
 
 static char *gXPFError;
 
+void xpf_clear_error(void)
+{
+	if (gXPFError) {
+		free(gXPFError);
+		gXPFError = NULL;
+	}
+}
+
 void xpf_set_error(const char *error, ...)
 {
 	char *newError = NULL;
@@ -572,6 +610,8 @@ const char *xpf_get_error(void)
 
 void xpf_stop(void)
 {
+	xpf_clear_error();
+
 	if (gXPF.mappedKernel) {
 		munmap(gXPF.mappedKernel, gXPF.kernelSize);
 	}
@@ -583,11 +623,21 @@ void xpf_stop(void)
 	}
 
 	if (gXPF.kernelTextSection) pfsec_free(gXPF.kernelTextSection);
+	if (gXPF.kernelEntryTextSection && gXPF.kernelEntryTextSection != gXPF.kernelTextSection && gXPF.kernelEntryTextSection != gXPF.kernelBootTextSection) {
+		pfsec_free(gXPF.kernelEntryTextSection);
+	}
+	if (gXPF.kernelBootTextSection) pfsec_free(gXPF.kernelBootTextSection);
 	if (gXPF.kernelPPLTextSection) pfsec_free(gXPF.kernelPPLTextSection);
 	if (gXPF.kernelStringSection) pfsec_free(gXPF.kernelStringSection);
 	if (gXPF.kernelConstSection) pfsec_free(gXPF.kernelConstSection);
 	if (gXPF.kernelDataConstSection) pfsec_free(gXPF.kernelDataConstSection);
 	if (gXPF.kernelDataSection) pfsec_free(gXPF.kernelDataSection);
+	if (gXPF.kernelRootDataConstSection && gXPF.kernelRootDataConstSection != gXPF.kernelDataConstSection) {
+		pfsec_free(gXPF.kernelRootDataConstSection);
+	}
+	if (gXPF.kernelRootDataSection && gXPF.kernelRootDataSection != gXPF.kernelDataSection) {
+		pfsec_free(gXPF.kernelRootDataSection);
+	}
 	if (gXPF.kernelOSLogSection) pfsec_free(gXPF.kernelOSLogSection);
 	if (gXPF.kernelAMFITextSection) pfsec_free(gXPF.kernelAMFITextSection);
 	if (gXPF.kernelAMFIStringSection) pfsec_free(gXPF.kernelAMFIStringSection);

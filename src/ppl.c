@@ -3,6 +3,14 @@
 #include <choma/arm64.h>
 #include <choma/PatchFinder.h>
 
+static PFSection *xpf_ppl_metric_text_section(void)
+{
+	return gXPF.kernelPPLTextSection ?: gXPF.kernelTextSection;
+}
+
+static uint64_t xpf_find_pmap_tt_deallocate_fallback(void);
+static uint64_t xpf_find_pmap_tt_deallocate_reference_fallback(uint32_t n);
+
 static uint64_t xpf_find_ppl_dispatch_section(void)
 {
 	uint32_t bAny = 0, bAnyMask = 0, movX15Any = 0, movX15AnyMask = 0;
@@ -194,6 +202,13 @@ static uint64_t xpf_find_pmap_pin_kernel_pages(void)
 static uint64_t xpf_find_pmap_pin_kernel_pages_reference(uint32_t idx)
 {
 	uint64_t pmap_pin_kernel_pages = xpf_item_resolve("kernelSymbol.pmap_pin_kernel_pages");
+	if (!pmap_pin_kernel_pages && !gXPF.kernelPPLTextSection) {
+		uint64_t fallbackRef = xpf_find_pmap_tt_deallocate_reference_fallback(idx + 1);
+		if (fallbackRef != 0) {
+			xpf_clear_error();
+			return fallbackRef;
+		}
+	}
 	XPF_ASSERT(pmap_pin_kernel_pages);
 
 	uint32_t ldrAnyInst = 0, ldrAnyMask = 0;
@@ -219,8 +234,131 @@ static uint64_t xpf_find_pmap_pin_kernel_pages_reference(uint32_t idx)
 	return ref;
 }
 
+static uint64_t xpf_find_pmap_tt_deallocate_fallback(void)
+{
+	PFStringMetric *stringMetric = pfmetric_string_init("pmap_tt_deallocate(): ptdp %p, count %d @%s:%d");
+	__block uint64_t stringAddr = 0;
+	pfmetric_run(gXPF.kernelStringSection, stringMetric, ^(uint64_t vmaddr, bool *stop){
+		stringAddr = vmaddr;
+		*stop = true;
+	});
+	pfmetric_free(stringMetric);
+
+	if (!stringAddr) {
+		stringMetric = pfmetric_string_init("\"pmap_tt_deallocate(): ptdp %p, count %d\\n\"");
+		pfmetric_run(gXPF.kernelStringSection, stringMetric, ^(uint64_t vmaddr, bool *stop) {
+			stringAddr = vmaddr;
+			*stop = true;
+		});
+		pfmetric_free(stringMetric);
+	}
+
+	XPF_ASSERT(stringAddr);
+
+	PFXrefMetric *xrefMetric = pfmetric_xref_init(stringAddr, XREF_TYPE_MASK_REFERENCE);
+	__block uint64_t functionStart = 0;
+	pfmetric_run(gXPF.kernelTextSection, xrefMetric, ^(uint64_t vmaddr, bool *stop) {
+		functionStart = pfsec_find_function_start(gXPF.kernelTextSection, vmaddr);
+		*stop = true;
+	});
+	pfmetric_free(xrefMetric);
+	XPF_ASSERT(functionStart);
+
+	return functionStart;
+}
+
+static uint64_t xpf_find_pmap_tt_deallocate_reference_fallback(uint32_t n)
+{
+	uint64_t pmap_tt_deallocate = xpf_find_pmap_tt_deallocate_fallback();
+	XPF_ASSERT(pmap_tt_deallocate);
+
+	uint32_t blAny = 0, blAnyMask = 0;
+	arm64_gen_b_l(OPT_BOOL(true), OPT_UINT64_NONE, OPT_UINT64_NONE, &blAny, &blAnyMask);
+
+	uint64_t toCheck = pmap_tt_deallocate;
+	uint64_t blAddr = 0;
+	for (int i = 0; i < 2; i++) {
+		blAddr = pfsec_find_next_inst(gXPF.kernelTextSection, toCheck, 80, blAny, blAnyMask);
+		toCheck = blAddr - 12;
+	}
+	XPF_ASSERT(blAddr);
+
+	uint32_t adrpInst = 0, adrpInstAny = 0;
+	arm64_gen_adr_p(OPT_BOOL(true), OPT_UINT64_NONE, OPT_UINT64_NONE, ARM64_REG_ANY, &adrpInst, &adrpInstAny);
+
+	toCheck = blAddr;
+	uint64_t adrpAddr = 0;
+	for (int i = 0; i < n; i++) {
+		adrpAddr = pfsec_find_next_inst(gXPF.kernelTextSection, toCheck, 80, adrpInst, adrpInstAny);
+		toCheck = adrpAddr + 4;
+	}
+	XPF_ASSERT(adrpAddr);
+
+	return pfsec_arm64_resolve_adrp_ldr_str_add_reference_auto(gXPF.kernelTextSection, adrpAddr + 4);
+}
+
+static uint64_t xpf_find_pmap_enter_options_addr_fallback(void)
+{
+	__block uint64_t stringAddr = 0;
+
+	PFStringMetric *stringMetric = pfmetric_string_init("pmap_enter_options_internal");
+	pfmetric_run(gXPF.kernelStringSection, stringMetric, ^(uint64_t vmaddr, bool *stop) {
+		stringAddr = vmaddr;
+		*stop = true;
+	});
+	pfmetric_free(stringMetric);
+
+	if (!stringAddr) {
+		stringMetric = pfmetric_string_init("\"pmap_enter_options() pmap %p v 0x%llx\\n\"");
+		pfmetric_run(gXPF.kernelStringSection, stringMetric, ^(uint64_t vmaddr, bool *stop) {
+			stringAddr = vmaddr;
+			*stop = true;
+		});
+		pfmetric_free(stringMetric);
+	}
+	XPF_ASSERT(stringAddr);
+
+	PFXrefMetric *xrefMetric = pfmetric_xref_init(stringAddr, XREF_TYPE_MASK_REFERENCE);
+	__block uint64_t functionStart = 0;
+	pfmetric_run(gXPF.kernelTextSection, xrefMetric, ^(uint64_t vmaddr, bool *stop) {
+		functionStart = pfsec_find_function_start(gXPF.kernelTextSection, vmaddr);
+		*stop = true;
+	});
+	pfmetric_free(xrefMetric);
+	XPF_ASSERT(functionStart);
+
+	return functionStart;
+}
+
+static uint64_t xpf_find_pmap_remove_options_fallback(void)
+{
+	__block uint64_t stringAddr = 0;
+
+	PFStringMetric *stringMetric = pfmetric_string_init("pmap_remove_options_internal");
+	pfmetric_run(gXPF.kernelStringSection, stringMetric, ^(uint64_t vmaddr, bool *stop) {
+		stringAddr = vmaddr;
+		*stop = true;
+	});
+	pfmetric_free(stringMetric);
+	XPF_ASSERT(stringAddr);
+
+	PFXrefMetric *xrefMetric = pfmetric_xref_init(stringAddr, XREF_TYPE_MASK_REFERENCE);
+	__block uint64_t functionStart = 0;
+	pfmetric_run(gXPF.kernelTextSection, xrefMetric, ^(uint64_t vmaddr, bool *stop) {
+		functionStart = pfsec_find_function_start(gXPF.kernelTextSection, vmaddr);
+		*stop = true;
+	});
+	pfmetric_free(xrefMetric);
+	XPF_ASSERT(functionStart);
+
+	return functionStart;
+}
+
 static uint64_t xpf_find_pmap_enter_pv(void)
 {
+	PFSection *pplTextSection = xpf_ppl_metric_text_section();
+	XPF_ASSERT(pplTextSection);
+
 	PFStringMetric *stringMetric = pfmetric_string_init("pmap_enter_pv");
 	XPF_ASSERT(stringMetric);
 
@@ -234,8 +372,8 @@ static uint64_t xpf_find_pmap_enter_pv(void)
 
 	PFXrefMetric *xrefMetric = pfmetric_xref_init(pmap_enter_pv_stringAddr, XREF_TYPE_MASK_REFERENCE);
 	__block uint64_t pmap_enter_pv = 0;
-	pfmetric_run(gXPF.kernelPPLTextSection, xrefMetric, ^(uint64_t vmaddr, bool *stop) {
-		pmap_enter_pv = pfsec_find_function_start(gXPF.kernelPPLTextSection, vmaddr);
+	pfmetric_run(pplTextSection, xrefMetric, ^(uint64_t vmaddr, bool *stop) {
+		pmap_enter_pv = pfsec_find_function_start(pplTextSection, vmaddr);
 		*stop = true;
 	});
 	pfmetric_free(xrefMetric);
@@ -245,19 +383,38 @@ static uint64_t xpf_find_pmap_enter_pv(void)
 
 static uint64_t xpf_find_pv_head_table(void)
 {
+	if (!gXPF.kernelPPLTextSection) {
+		uint64_t fallbackRef = xpf_find_pmap_tt_deallocate_reference_fallback(2);
+		if (fallbackRef != 0) {
+			xpf_clear_error();
+			return fallbackRef;
+		}
+	}
+
+	PFSection *pplTextSection = xpf_ppl_metric_text_section();
+	XPF_ASSERT(pplTextSection);
+
 	uint64_t pmap_enter_pv = xpf_item_resolve("kernelSymbol.pmap_enter_pv");
 	XPF_ASSERT(pmap_enter_pv);
 
 	uint32_t ldrAnyInst = 0, ldrAnyMask = 0;
 	arm64_gen_ldr_imm(0, LDR_STR_TYPE_UNSIGNED, ARM64_REG_ANY, ARM64_REG_ANY, OPT_UINT64_NONE, &ldrAnyInst, &ldrAnyMask);
 
-	uint64_t ref = pfsec_find_next_inst(gXPF.kernelPPLTextSection, pmap_enter_pv, 0, ldrAnyInst, ldrAnyMask);
+	uint64_t ref = pfsec_find_next_inst(pplTextSection, pmap_enter_pv, 0, ldrAnyInst, ldrAnyMask);
 	XPF_ASSERT(ref);
-	return pfsec_arm64_resolve_adrp_ldr_str_add_reference_auto(gXPF.kernelPPLTextSection, ref);
+	return pfsec_arm64_resolve_adrp_ldr_str_add_reference_auto(pplTextSection, ref);
 }
 
 static uint64_t xpf_find_pmap_enter_options_addr(void)
 {
+	if (!gXPF.kernelPPLTextSection) {
+		uint64_t fallbackRef = xpf_find_pmap_enter_options_addr_fallback();
+		if (fallbackRef != 0) {
+			xpf_clear_error();
+			return fallbackRef;
+		}
+	}
+
 	uint64_t pmap_enter_options_ppl = xpf_item_resolve("kernelSymbol.pmap_enter_options_ppl");
 	XPF_ASSERT(pmap_enter_options_ppl);
 
@@ -280,6 +437,14 @@ static uint64_t xpf_find_pmap_enter_options_addr(void)
 
 static uint64_t xpf_find_pmap_remove_options(void)
 {
+	if (!gXPF.kernelPPLTextSection) {
+		uint64_t fallbackRef = xpf_find_pmap_remove_options_fallback();
+		if (fallbackRef != 0) {
+			xpf_clear_error();
+			return fallbackRef;
+		}
+	}
+
     uint64_t pmap_remove_options_ppl = xpf_item_resolve("kernelSymbol.pmap_remove_options_ppl");
 	XPF_ASSERT(pmap_remove_options_ppl);
 

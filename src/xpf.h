@@ -31,6 +31,7 @@ uint64_t xpfsec_decode_pointer(PFSection *section, uint64_t vmaddr, uint64_t val
 bool xpf_set_is_supported(const char *name);
 int xpf_offset_dictionary_add_set(xpc_object_t xdict, XPFSet *set);
 xpc_object_t xpf_construct_offset_dictionary(const char *sets[]);
+void xpf_clear_error(void);
 void xpf_set_error(const char *error, ...);
 const char *xpf_get_error(void);
 void xpf_print_all_items(void);
@@ -58,12 +59,16 @@ typedef struct s_XPF {
 	uint64_t kernelEntry;
 
 	PFSection *kernelTextSection;
+	PFSection *kernelEntryTextSection;
+	PFSection *kernelBootTextSection;
 	PFSection *kernelPinstSection;
 	PFSection *kernelPPLTextSection;
 	PFSection *kernelStringSection;
 	PFSection *kernelConstSection;
 	PFSection *kernelDataConstSection;
 	PFSection *kernelDataSection;
+	PFSection *kernelRootDataConstSection;
+	PFSection *kernelRootDataSection;
 	PFSection *kernelOSLogSection;
 	PFSection *kernelPrelinkTextSection;
 	PFSection *kernelPLKTextSection;
