@@ -1,5 +1,69 @@
 #include "xpf.h"
 
+static PFSection *xpf_entry_text_section(void)
+{
+	return gXPF.kernelEntryTextSection ?: gXPF.kernelTextSection;
+}
+
+static bool xpf_any_text_section_contains(uint64_t vmaddr)
+{
+	return (gXPF.kernelTextSection && pfsec_contains_vmaddr(gXPF.kernelTextSection, vmaddr))
+	    || (gXPF.kernelBootTextSection && pfsec_contains_vmaddr(gXPF.kernelBootTextSection, vmaddr));
+}
+
+static PFSection *xpf_text_section_for_vmaddr(uint64_t vmaddr)
+{
+	if (gXPF.kernelTextSection && pfsec_contains_vmaddr(gXPF.kernelTextSection, vmaddr)) {
+		return gXPF.kernelTextSection;
+	}
+	if (gXPF.kernelBootTextSection && pfsec_contains_vmaddr(gXPF.kernelBootTextSection, vmaddr)) {
+		return gXPF.kernelBootTextSection;
+	}
+	return xpf_entry_text_section();
+}
+
+static uint64_t xpf_follow_entry_trampoline(PFSection *section, uint64_t target)
+{
+	if (!section || !pfsec_contains_vmaddr(section, target)) {
+		return target;
+	}
+
+	uint32_t inst0 = pfsec_read32(section, target + 0x0);
+	uint32_t inst1 = pfsec_read32(section, target + 0x4);
+	uint32_t inst2 = pfsec_read32(section, target + 0x8);
+	uint32_t inst3 = pfsec_read32(section, target + 0xc);
+
+	bool looksLikeFrameSetup = (inst0 == 0xa9bf7bfd) && (inst1 == 0x910003fd);
+	if (!looksLikeFrameSetup) {
+		return target;
+	}
+
+	uint32_t blAny = 0, blAnyMask = 0;
+	arm64_gen_b_l(OPT_BOOL(true), OPT_UINT64_NONE, OPT_UINT64_NONE, &blAny, &blAnyMask);
+	if ((inst2 & blAnyMask) != blAny) {
+		return target;
+	}
+
+	uint64_t callTarget = 0;
+	if (arm64_dec_b_l(inst2, target + 0x8, &callTarget, NULL) != 0) {
+		return target;
+	}
+	if (!xpf_any_text_section_contains(callTarget)) {
+		return target;
+	}
+
+	uint32_t bAny = 0, bAnyMask = 0;
+	arm64_gen_b_l(OPT_BOOL(false), OPT_UINT64_NONE, OPT_UINT64_NONE, &bAny, &bAnyMask);
+	if ((inst3 & bAnyMask) == bAny) {
+		uint64_t spinTarget = 0;
+		if (arm64_dec_b_l(inst3, target + 0xc, &spinTarget, NULL) == 0 && spinTarget == (target + 0xc)) {
+			return callTarget;
+		}
+	}
+
+	return target;
+}
+
 static uint64_t xpf_find_arm_vm_init(void)
 {
 	PFStringMetric *contiguousHintMetric = pfmetric_string_init("use_contiguous_hint");
@@ -119,7 +183,8 @@ static uint64_t xpf_find_ARM_TT_L1_INDEX_MASK(void)
 
 static uint64_t xpf_find_PT_INDEX_MAX(void)
 {
-	PFSection *textSection = gXPF.kernelIsArm64e ? gXPF.kernelPPLTextSection : gXPF.kernelTextSection;
+	PFSection *textSection = (gXPF.kernelIsArm64e && gXPF.kernelPPLTextSection) ? gXPF.kernelPPLTextSection : gXPF.kernelTextSection;
+	XPF_ASSERT(textSection);
 
 	PFStringMetric *stringMetric = pfmetric_string_init("%s: out of PTD entries and for some reason didn't allocate more %d %p");
 	__block uint64_t stringAddr = 0;
@@ -187,6 +252,76 @@ static uint64_t xpf_find_phystokv(void)
 	return phystokv;
 }
 
+static bool xpf_vmaddr_is_in_known_text_or_const(uint64_t vmaddr)
+{
+	PFSection *sections[] = {
+		gXPF.kernelTextSection,
+		gXPF.kernelBootTextSection,
+		gXPF.kernelStringSection,
+		gXPF.kernelConstSection,
+		gXPF.kernelOSLogSection,
+		NULL,
+	};
+
+	for (uint32_t i = 0; sections[i] != NULL; i++) {
+		if (pfsec_contains_vmaddr(sections[i], vmaddr)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static uint64_t xpf_find_kvtophys_related_reference(uint32_t refIndex)
+{
+	PFStringMetric *stringMetric = pfmetric_string_init("kvtophys_nofail");
+	__block uint64_t stringAddr = 0;
+	pfmetric_run(gXPF.kernelStringSection, stringMetric, ^(uint64_t vmaddr, bool *stop) {
+		stringAddr = vmaddr;
+		*stop = true;
+	});
+	pfmetric_free(stringMetric);
+	XPF_ASSERT(stringAddr);
+
+	PFXrefMetric *xrefMetric = pfmetric_xref_init(stringAddr, XREF_TYPE_MASK_REFERENCE);
+	__block uint64_t functionStart = 0;
+	pfmetric_run(gXPF.kernelTextSection, xrefMetric, ^(uint64_t vmaddr, bool *stop) {
+		functionStart = pfsec_find_function_start(gXPF.kernelTextSection, vmaddr);
+		*stop = true;
+	});
+	pfmetric_free(xrefMetric);
+	XPF_ASSERT(functionStart);
+
+	uint64_t foundRefs[16] = { 0 };
+	uint32_t foundCount = 0;
+	for (uint64_t addr = functionStart; addr < (functionStart + 0x120); addr += 4) {
+		uint64_t ref = pfsec_arm64_resolve_adrp_ldr_str_add_reference_auto(gXPF.kernelTextSection, addr);
+		if (ref == 0 || xpf_vmaddr_is_in_known_text_or_const(ref)) {
+			continue;
+		}
+
+		bool duplicate = false;
+		for (uint32_t i = 0; i < foundCount; i++) {
+			if (foundRefs[i] == ref) {
+				duplicate = true;
+				break;
+			}
+		}
+		if (duplicate) {
+			continue;
+		}
+
+		if (foundCount == refIndex) {
+			return ref;
+		}
+		foundRefs[foundCount++] = ref;
+		if (foundCount >= (sizeof(foundRefs) / sizeof(foundRefs[0]))) {
+			break;
+		}
+	}
+
+	return 0;
+}
+
 /*static uint64_t xpf_find_gVirtSize(void)
 {
 	return 0;
@@ -195,7 +330,14 @@ static uint64_t xpf_find_phystokv(void)
 static uint64_t xpf_find_ptov_table(void)
 {
 	uint64_t phystokv = xpf_item_resolve("kernelSymbol.phystokv");
-	XPF_ASSERT(phystokv);
+	if (!phystokv) {
+		uint64_t fallbackPtovTable = xpf_find_kvtophys_related_reference(0);
+		if (fallbackPtovTable != 0) {
+			xpf_clear_error();
+			return fallbackPtovTable;
+		}
+		XPF_ASSERT(phystokv);
+	}
 
 	uint32_t ldrAny = 0, ldrAnyMask = 0;
 	arm64_gen_ldr_imm(0, LDR_STR_TYPE_UNSIGNED, ARM64_REG_ANY, ARM64_REG_ANY, OPT_UINT64_NONE, &ldrAny, &ldrAnyMask);
@@ -207,37 +349,91 @@ static uint64_t xpf_find_ptov_table(void)
 		ldrAddr = pfsec_find_next_inst(gXPF.kernelTextSection, toCheck, 20, ldrAny, ldrAnyMask);
 		toCheck = ldrAddr + 4;
 	}
-	XPF_ASSERT(ldrAddr);
+	if (!ldrAddr) {
+		uint64_t fallbackPtovTable = xpf_find_kvtophys_related_reference(0);
+		if (fallbackPtovTable != 0) {
+			xpf_clear_error();
+			return fallbackPtovTable;
+		}
+		XPF_ASSERT(ldrAddr);
+	}
 
 	return pfsec_arm64_resolve_adrp_ldr_str_add_reference_auto(gXPF.kernelTextSection, ldrAddr);
 }
 
 static uint64_t xpf_find_start_first_cpu(void)
 {
+	PFSection *entryTextSection = xpf_entry_text_section();
+	XPF_ASSERT(entryTextSection);
+
 	uint64_t start_first_cpu = 0;
-	arm64_dec_b_l(pfsec_read32(gXPF.kernelTextSection, gXPF.kernelEntry), gXPF.kernelEntry, &start_first_cpu, NULL);
-	return start_first_cpu;
+	if (arm64_dec_b_l(pfsec_read32(entryTextSection, gXPF.kernelEntry), gXPF.kernelEntry, &start_first_cpu, NULL) == 0
+	    && start_first_cpu != gXPF.kernelEntry
+	    && pfsec_contains_vmaddr(entryTextSection, start_first_cpu)) {
+		return xpf_follow_entry_trampoline(entryTextSection, start_first_cpu);
+	}
+
+	uint32_t bAny = 0, bAnyMask = 0;
+	arm64_gen_b_l(OPT_BOOL(false), OPT_UINT64_NONE, OPT_UINT64_NONE, &bAny, &bAnyMask);
+	uint32_t blAny = 0, blAnyMask = 0;
+	arm64_gen_b_l(OPT_BOOL(true), OPT_UINT64_NONE, OPT_UINT64_NONE, &blAny, &blAnyMask);
+
+	for (uint64_t addr = gXPF.kernelEntry; addr < (gXPF.kernelEntry + 0x40); addr += 4) {
+		uint32_t inst = pfsec_read32(entryTextSection, addr);
+		if (((inst & bAnyMask) != bAny) && ((inst & blAnyMask) != blAny)) {
+			continue;
+		}
+
+		uint64_t candidate = 0;
+		if (arm64_dec_b_l(inst, addr, &candidate, NULL) != 0) {
+			continue;
+		}
+		if (candidate <= addr) {
+			continue;
+		}
+		if (!pfsec_contains_vmaddr(entryTextSection, candidate)) {
+			continue;
+		}
+		return xpf_follow_entry_trampoline(entryTextSection, candidate);
+	}
+
+	return 0;
 }
 
 static uint64_t xpf_find_cpu_ttep(void)
 {
 	uint64_t start_first_cpu = xpf_item_resolve("kernelSymbol.start_first_cpu");
+	PFSection *startFirstCpuSection = xpf_text_section_for_vmaddr(start_first_cpu);
+	XPF_ASSERT(startFirstCpuSection);
 
 	uint32_t cbzX21Any = 0, cbzX21AnyMask = 0;
 	arm64_gen_cb_n_z(OPT_BOOL(false), ARM64_REG_X(21), OPT_UINT64_NONE, &cbzX21Any, &cbzX21AnyMask);
 
-	uint64_t cpu_ttep_pre = pfsec_find_next_inst(gXPF.kernelTextSection, start_first_cpu, 0, cbzX21Any, cbzX21AnyMask);
+	uint64_t cpu_ttep_pre = pfsec_find_next_inst(startFirstCpuSection, start_first_cpu, 0, cbzX21Any, cbzX21AnyMask);
 	XPF_ASSERT(cpu_ttep_pre);
 
-	uint64_t addAddr = cpu_ttep_pre + 8;
-	return pfsec_arm64_resolve_adrp_ldr_str_add_reference_auto(gXPF.kernelTextSection, addAddr);
+	const uint64_t candidateOffsets[] = {
+		8,
+		12,
+		16,
+	};
+	for (uint32_t i = 0; i < (sizeof(candidateOffsets) / sizeof(candidateOffsets[0])); i++) {
+		uint64_t cpu_ttep = pfsec_arm64_resolve_adrp_ldr_str_add_reference_auto(startFirstCpuSection, cpu_ttep_pre + candidateOffsets[i]);
+		if (cpu_ttep != 0) {
+			return cpu_ttep;
+		}
+	}
+
+	return 0;
 }
 
 static uint64_t xpf_find_kernel_el(void)
 {
 	uint64_t start_first_cpu = xpf_item_resolve("kernelSymbol.start_first_cpu");
+	PFSection *startFirstCpuSection = xpf_text_section_for_vmaddr(start_first_cpu);
+	XPF_ASSERT(startFirstCpuSection);
 
-	uint32_t inst = pfsec_read32(gXPF.kernelTextSection, start_first_cpu + 16);
+	uint32_t inst = pfsec_read32(startFirstCpuSection, start_first_cpu + 16);
 	if (inst == 0xd5384240 /* msr x0, CurrentEL */) {
 		return 2;
 	}
